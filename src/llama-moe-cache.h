@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -75,6 +76,9 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // human-readable hit/miss counters, empty if no expert was looked up
+    std::string stats_string() const;
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them

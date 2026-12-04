@@ -130,6 +130,9 @@ struct llama_moe_cache_borrow_info {
 
 LLAMA_API llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// human-readable hit/miss counters of the MoE cache, empty if the context has none
+LLAMA_API std::string llama_get_moe_cache_stats(const struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

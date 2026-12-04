@@ -1682,31 +1682,39 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void log_stats() const {
-        auto log = [](const char * name, const stats & st) {
+    std::string stats_string() const {
+        std::string out;
+        auto add = [&out](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
                 return;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
+            out += format("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
-        log("ubatch <= 8", stats_small);
-        log("ubatch  > 8", stats_large);
+        add("ubatch <= 8", stats_small);
+        add("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+            out += format("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
         const size_t n_host = stats_host.hits + stats_host.misses;
         if (n_host > 0 || stats_host.fallback_experts > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: device misses: host hits = %zu, host misses = %zu, fallback experts = %zu, host hit rate = %.2f%%; disk: reads = %zu, read = %.2f MiB\n",
+            out += format("llama_moe_cache: device misses: host hits = %zu, host misses = %zu, fallback experts = %zu, host hit rate = %.2f%%; disk: reads = %zu, read = %.2f MiB\n",
                 stats_host.hits, stats_host.misses, stats_host.fallback_experts,
                 n_host > 0 ? 100.0*stats_host.hits/n_host : 0.0, stats_host.reads, stats_host.bytes/1024.0/1024.0);
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
-                LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
+                out += format("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
                     groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
             }
+        }
+        return out;
+    }
+    void log_stats() const {
+        const std::string out = stats_string();
+        if (!out.empty()) {
+            LLAMA_LOG_INFO("%s", out.c_str());
         }
     }
 };
@@ -1857,6 +1865,10 @@ llama_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t dev)
         res.n_fill = d.n_fill;
     }
     return res;
+}
+
+std::string llama_moe_cache::stats_string() const {
+    return pimpl->stats_string();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

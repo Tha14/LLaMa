@@ -837,6 +837,13 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (ctx_tgt) {
+            const std::string moe_stats = llama_get_moe_cache_stats(ctx_tgt);
+            if (!moe_stats.empty()) {
+                SLT_INF(*this, "%s", moe_stats.c_str());
+            }
+        }
     }
 
     json to_json(bool only_metrics = false) const {
