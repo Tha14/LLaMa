@@ -452,10 +452,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       device_vram_mib);
         std::string device_name(prop.name);
         if (device_name == "NVIDIA GeForce MX450") {
+            info.devices[id].no_tensor_cores = true;
             turing_devices_without_mma.push_back({ id, device_name });
         } else if (device_name == "NVIDIA GeForce MX550") {
+            info.devices[id].no_tensor_cores = true;
             turing_devices_without_mma.push_back({ id, device_name });
         } else if (device_name.substr(0, 21) == "NVIDIA GeForce GTX 16") {
+            info.devices[id].no_tensor_cores = true;
             turing_devices_without_mma.push_back({ id, device_name });
         }
 

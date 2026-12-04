@@ -684,6 +684,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
+    const bool no_mma = ggml_cuda_info().devices[device].no_tensor_cores;
 
     switch (K->ne[0]) {
         case  40:
@@ -767,7 +768,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && !no_mma && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -789,7 +790,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
-    if (turing_mma_available(cc)) {
+    if (!no_mma && turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4

@@ -35,6 +35,10 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// number of layers that hold weights, the unit of n_gpu_layers and tensor_split
+// smaller than llama_model_n_layer() for looped architectures whose extra cache slots alias other layers
+LLAMA_API int32_t llama_model_n_layer_offload(const struct llama_model * model);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -115,6 +119,16 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+struct llama_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    int32_t  n_slots;
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 

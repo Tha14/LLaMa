@@ -1,189 +1,193 @@
-name: CI (CUDA, windows)
+name: Build (Windows x64 CUDA 12)
 
-# TODO: this workflow is only triggered manually because it is very heavy on the CI
-#       when we provision dedicated windows runners, we can enable it for pushes too
-# note: running this workflow manually will populate the ccache for the release builds
-#       this can be used before merging a PR to speed up the release workflow
 on:
-  workflow_dispatch: # allows manual triggering
+  push:
+  workflow_dispatch:
 
-cache-mode: write
 permissions:
-  actions: write
   contents: read
 
-# note: this will run in queue with the release workflow
 concurrency:
-  group: release
-  queue: max
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
-  GH_TOKEN: ${{ github.token }}
-  GGML_NLOOP: 3
-  GGML_N_THREADS: 1
+  # Keep this at 12.4: CUDA 13.x drops Pascal support. Change deliberately only.
+  CUDA_VERSION: '12.4'
+  # Keep both architectures: an SM61-only build broke MMVQ on SM75 (issue #24064).
+  # "-real" emits native cubins only (no JIT PTX); do not switch to -virtual without
+  # re-validating on the GTX 1660 Super and GTX 1050 Ti.
+  CUDA_ARCHITECTURES: '61-real;75-real'
+  CCCL_VERSION: 'v3.4.3'
+  # Update this key if CUDA_VERSION, CUDA_ARCHITECTURES or the MSVC compiler changes.
+  CACHE_KEY: fork-windows-2022-x64-cuda12-sm61-sm75-real
   LLAMA_ARG_LOG_COLORS: 1
   LLAMA_ARG_LOG_PREFIX: 1
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
-  cuda:
-    name: windows-cuda (${{ matrix.cuda }}, ${{ matrix.arch }})
+  build:
+    name: windows-2022 / x64 / cuda12 / sm61+sm75
     runs-on: windows-2022
 
     permissions:
+      contents: read
       actions: write
-
-    strategy:
-      matrix:
-        include:
-          # CTK >= 13.5 bundles CCCL >= 3.5; omit GGML_CUDA_CCCL_VERSION for those versions.
-          - cuda: '12.4'
-            arch: x64
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
-          - cuda: '13.5'
-            arch: x64
-            defines: ''
-          - cuda: '13.5'
-            arch: arm64
-            defines: '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake'
 
     steps:
       - name: Clone
-        id: checkout
         uses: actions/checkout@v6
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: release-windows-2022-${{ matrix.arch }}-cuda-${{ matrix.cuda }}
+          key: ${{ env.CACHE_KEY }}
+          variant: ccache
+          evict-old-files: 1d
+          max-size: 1G
+          job-summary: ccache statistics (Windows x64 CUDA)
 
-      - name: Install Cuda Toolkit
+      - name: Install CUDA Toolkit
         uses: ./.github/actions/windows-setup-cuda
         with:
-          cuda_version: ${{ matrix.cuda }}
-          cuda_arch: ${{ matrix.arch }}
+          cuda_version: ${{ env.CUDA_VERSION }}
+          cuda_arch: x64
 
       - name: Install Ninja
-        id: install_ninja
-        run: |
-          choco install ninja
+        run: choco install ninja -y --no-progress
 
       - name: Build
-        id: cmake_build
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch == 'x64' && 'x64' || 'amd64_arm64' }}
+          echo Build started: %DATE% %TIME%
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_NATIVE=OFF ^
-            -DGGML_CPU=OFF ^
             -DGGML_CUDA=ON ^
-            -DLLAMA_BUILD_BORINGSSL=ON ${{ matrix.defines }}
+            -DCMAKE_CUDA_ARCHITECTURES="61-real;75-real" ^
+            -DGGML_CUDA_CCCL_VERSION=${{ env.CCCL_VERSION }} ^
+            -DLLAMA_BUILD_BORINGSSL=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
-          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+          if %NINJA_JOBS% LSS 1 set NINJA_JOBS=1
+          cmake --build build --config Release -j %NINJA_JOBS% --target llama-cli llama-server llama-bench ggml-cpu ggml-cuda
+          echo Build finished: %DATE% %TIME%
+
+      - name: ccache statistics
+        shell: pwsh
+        run: |
+          ccache -s
+          ccache -s | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Validate binaries and CUDA configuration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'build\bin\Release'
+          foreach ($file in 'llama-cli.exe', 'llama-server.exe', 'llama-bench.exe', 'ggml-cpu.dll', 'ggml-cuda.dll') {
+            if (-not (Test-Path "$bin\$file")) { throw "Missing expected file: $bin\$file" }
+          }
+          $archLine = Select-String -Path 'build\CMakeCache.txt' -Pattern '^CMAKE_CUDA_ARCHITECTURES:[^=]*=' | Select-Object -First 1
+          if (-not $archLine) { throw 'CMAKE_CUDA_ARCHITECTURES not found in CMakeCache.txt' }
+          Write-Host "CUDA architectures in cache: $($archLine.Line)"
+          $archValues = ($archLine.Line -split '=', 2)[1] -split ';'
+          foreach ($required in '61', '75') {
+            if (-not ($archValues | Where-Object { $_ -match "^$required(-real|-virtual)?$" })) {
+              throw "CMAKE_CUDA_ARCHITECTURES does not include $required : $($archLine.Line)"
+            }
+          }
+          foreach ($exe in 'llama-cli.exe', 'llama-server.exe', 'llama-bench.exe') {
+            & "$bin\$exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "$exe --version failed with exit code $LASTEXITCODE" }
+          }
+
+      - name: Informational device enumeration
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & 'build\bin\Release\llama-cli.exe' --list-devices
+
+      - name: Package distribution
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $label = 'init'
+
+          try {
+            $label = 'short sha'
+            $short = $env:GITHUB_SHA.Substring(0, 7)
+            "SHORT_SHA=$short" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+            $label = 'stage build outputs'
+            $stage = 'dist\cuda'
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Get-ChildItem -Path 'build\bin\Release' -File |
+              Where-Object { $_.Extension -ne '.pdb' } |
+              Copy-Item -Destination $stage -Force
+            Get-ChildItem -Path 'build\bin\Release' -Directory |
+              Copy-Item -Destination $stage -Recurse -Force
+            Write-Host 'PKG: staged build outputs'
+
+            $label = 'stage CUDA runtime'
+            $runtimeSources = @(
+              (Join-Path $env:CUDA_PATH 'bin'),
+              (Join-Path $env:CUDA_PATH 'lib'),
+              (Join-Path $env:CUDA_PATH 'bin\x64')
+            )
+            foreach ($src in $runtimeSources) {
+              if (Test-Path $src) {
+                robocopy $src $stage cudart64_*.dll cublas64_*.dll cublasLt64_*.dll /NFL /NDL /NJH /NJS /NP /NC /NS
+                $rc = $LASTEXITCODE
+                Write-Host "PKG: robocopy $src -> $rc"
+                if ($rc -ge 8) { throw "robocopy failed from $src with exit code $rc" }
+              }
+            }
+            $runtime = @(Get-ChildItem -Path $stage -File | Where-Object { $_.Name -match '^(cudart64_|cublas64_|cublasLt64_)' })
+            if ($runtime.Count -eq 0) { throw 'No CUDA runtime DLLs were packaged' }
+            Write-Host "PKG: staged $($runtime.Count) CUDA runtime DLLs"
+
+            $label = 'write README'
+            Copy-Item -Path 'LICENSE' -Destination $stage -Force
+            $readme = @(
+              'llama.cpp - Windows x64 CUDA build',
+              "Commit: $env:GITHUB_SHA",
+              "CUDA Toolkit: $env:CUDA_VERSION (CCCL $env:CCCL_VERSION)",
+              'CUDA architectures: 61-real (Pascal, GTX 1050 Ti), 75-real (Turing, GTX 1660 Super / GTX 1650 Mobile); native cubins only',
+              'Configuration: MSVC, Release, Ninja Multi-Config, GGML_CUDA=ON, GGML_NATIVE=OFF, GGML_BACKEND_DL=ON',
+              'Bundled: executables, GGML/CPU/CUDA backends, required CUDA runtime DLLs, LICENSE, README.txt',
+              'Requires: a compatible NVIDIA display driver. The driver is not bundled and no toolkit install is needed.'
+            )
+            Set-Content -Path "$stage\README.txt" -Value $readme -Encoding utf8
+
+            $label = 'compress archive'
+            $zip = "llama-cpp-windows-x64-cuda12-sm61-sm75-$short.zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force
+            if (-not (Test-Path $zip)) { throw "Failed to create $zip" }
+            "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "PKG: created $zip"
+          } catch {
+            Write-Host "PKG FAILED ($label): $($_.Exception.Message)"
+            Write-Host $_.ScriptStackTrace
+            throw
+          }
+          $LASTEXITCODE = 0
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-cpp-windows-x64-cuda12-sm61-sm75-${{ env.SHORT_SHA }}
+          path: ${{ env.ZIP }}
+          if-no-files-found: error
+          retention-days: 30
 
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
-          key: release-windows-2022-${{ matrix.arch }}-cuda-${{ matrix.cuda }}
-
-  hip:
-    runs-on: windows-2022
-
-    permissions:
-      actions: write
-
-    env:
-      # Make sure this is in sync with build-cache.yml
-      ROCM_VERSION: "7.14.0"
-
-    strategy:
-      matrix:
-        include:
-          # sync with release.yml
-          - name: "radeon"
-            gpu_targets: "gfx1150;gfx1151;gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1030;gfx1031;gfx1032"
-
-    steps:
-      - name: Clone
-        id: checkout
-        uses: actions/checkout@v6
-
-      # - name: Cache ROCm Installation
-      #   uses: actions/cache@v5
-      #   id: cache-rocm
-      #   with:
-      #     path: C:\TheRock\build
-      #     key: rocm-wheels-${{ env.ROCM_VERSION }}-multi-arch-${{ runner.os }}
-
-      - name: Setup ROCm
-        # if: steps.cache-rocm.outputs.cache-hit != 'true'
-        uses: ./.github/actions/windows-setup-rocm
-        with:
-          version: ${{ env.ROCM_VERSION }}
-
-      - name: Setup ROCm Environment
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          # Activate venv from cache or fresh install
-          & C:\TheRock\build\.venv\Scripts\Activate.ps1
-
-          # Expand the devel tree (idempotent; no-op if already done during install)
-          rocm-sdk init
-          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed with exit code $LASTEXITCODE" }
-
-          # Get ROCm installation paths using the rocm-sdk CLI tool
-          $rocmPath = (rocm-sdk path --root)
-          if (-not $rocmPath) { throw "rocm-sdk path --root returned empty - devel package may not be installed" }
-          $rocmPath = $rocmPath.Trim()
-          $cmakePath = (rocm-sdk path --cmake).Trim()
-          $binPath = (rocm-sdk path --bin).Trim()
-          write-host "ROCm root: $rocmPath"
-
-          echo "HIP_PATH=$rocmPath" >> $env:GITHUB_ENV
-          echo "CMAKE_PREFIX_PATH=$cmakePath" >> $env:GITHUB_ENV
-          echo "HIP_DEVICE_LIB_PATH=$rocmPath\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
-          echo "HIP_PLATFORM=amd" >> $env:GITHUB_ENV
-          echo "LLVM_PATH=$rocmPath\lib\llvm" >> $env:GITHUB_ENV
-          echo "$binPath" >> $env:GITHUB_PATH
-
-          # Keep venv in PATH for subsequent steps
-          echo "C:\TheRock\build\.venv\Scripts" >> $env:GITHUB_PATH
-
-      - name: Verify ROCm
-        id: verify
-        run: |
-          # Test the ROCm clang shipped in the installed wheel
-          & "${env:HIP_PATH}\lib\llvm\bin\clang.exe" --version
-
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
-        with:
-          # TODO: this build does not match the build in release.yml, so we use a different cache key
-          #       ideally, the builds should match, similar to the CUDA build above so that we would be able
-          #       to populate the ccache for the release with manual runs of this workflow
-          #key: release-windows-2022-x64-hip-${{ env.ROCM_VERSION }}-${{ matrix.name }}
-          key: cuda-windows-2022-x64-hip-${{ env.ROCM_VERSION }}-${{ matrix.name }}
-
-      - name: Build
-        id: cmake_build
-        run: |
-          cmake -G "Unix Makefiles" -B build -S . `
-            -DCMAKE_PREFIX_PATH="${env:HIP_PATH}" `
-            -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
-            -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
-            -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DLLAMA_BUILD_BORINGSSL=ON `
-            -DHIP_PATH="${env:HIP_PATH}" `
-            -DGGML_HIP=ON `
-            -DGPU_TARGETS="gfx1100" `
-            -DGGML_RPC=ON
-          cmake --build build -j ${env:NUMBER_OF_PROCESSORS}
-
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
-        with:
-          #key: release-windows-2022-x64-hip-${{ env.ROCM_VERSION }}-${{ matrix.name }}
-          key: cuda-windows-2022-x64-hip-${{ env.ROCM_VERSION }}-${{ matrix.name }}
+          key: ${{ env.CACHE_KEY }}
+          older: 5m
+          min: 1
+          dry-run: ${{ github.event_name != 'push' }}
