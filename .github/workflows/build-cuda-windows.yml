@@ -131,6 +131,8 @@ jobs:
             Write-Host 'PKG: staged build outputs'
 
             $label = 'stage CUDA runtime'
+            $stage_runtime = 'dist\cuda-runtime'
+            New-Item -ItemType Directory -Force -Path $stage_runtime | Out-Null
             $runtimeSources = @(
               (Join-Path $env:CUDA_PATH 'bin'),
               (Join-Path $env:CUDA_PATH 'lib'),
@@ -138,13 +140,13 @@ jobs:
             )
             foreach ($src in $runtimeSources) {
               if (Test-Path $src) {
-                robocopy $src $stage cudart64_*.dll cublas64_*.dll cublasLt64_*.dll /NFL /NDL /NJH /NJS /NP /NC /NS
+                robocopy $src $stage_runtime cudart64_*.dll cublas64_*.dll cublasLt64_*.dll /NFL /NDL /NJH /NJS /NP /NC /NS
                 $rc = $LASTEXITCODE
                 Write-Host "PKG: robocopy $src -> $rc"
                 if ($rc -ge 8) { throw "robocopy failed from $src with exit code $rc" }
               }
             }
-            $runtime = @(Get-ChildItem -Path $stage -File | Where-Object { $_.Name -match '^(cudart64_|cublas64_|cublasLt64_)' })
+            $runtime = @(Get-ChildItem -Path $stage_runtime -File | Where-Object { $_.Name -match '^(cudart64_|cublas64_|cublasLt64_)' })
             if ($runtime.Count -eq 0) { throw 'No CUDA runtime DLLs were packaged' }
             Write-Host "PKG: staged $($runtime.Count) CUDA runtime DLLs"
 
@@ -156,17 +158,22 @@ jobs:
               "CUDA Toolkit: $env:CUDA_VERSION (CCCL $env:CCCL_VERSION)",
               'CUDA architectures: 61-real (Pascal, GTX 1050 Ti), 75-real (Turing, GTX 1660 Super / GTX 1650 Mobile); native cubins only',
               'Configuration: MSVC, Release, Ninja Multi-Config, GGML_CUDA=ON, GGML_NATIVE=OFF, GGML_BACKEND_DL=ON',
-              'Bundled: executables, GGML/CPU/CUDA backends, required CUDA runtime DLLs, LICENSE, README.txt',
+              'Bundled in this archive: executables, GGML/CPU/CUDA backends, LICENSE, README.txt',
+              'The CUDA runtime DLLs are in a separate artifact (-runtime); copy them next to the executables to enable the CUDA backend.',
               'Requires: a compatible NVIDIA display driver. The driver is not bundled and no toolkit install is needed.'
             )
             Set-Content -Path "$stage\README.txt" -Value $readme -Encoding utf8
 
-            $label = 'compress archive'
+            $label = 'compress archives'
             $zip = "llama-cpp-windows-x64-cuda12-sm61-sm75-$short.zip"
+            $zip_runtime = "llama-cpp-windows-x64-cuda12-sm61-sm75-runtime-$short.zip"
             Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force
             if (-not (Test-Path $zip)) { throw "Failed to create $zip" }
+            Compress-Archive -Path "$stage_runtime\*" -DestinationPath $zip_runtime -CompressionLevel Optimal -Force
+            if (-not (Test-Path $zip_runtime)) { throw "Failed to create $zip_runtime" }
             "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            Write-Host "PKG: created $zip"
+            "ZIP_RUNTIME=$zip_runtime" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "PKG: created $zip and $zip_runtime"
           } catch {
             Write-Host "PKG FAILED ($label): $($_.Exception.Message)"
             Write-Host $_.ScriptStackTrace
@@ -174,11 +181,19 @@ jobs:
           }
           $LASTEXITCODE = 0
 
-      - name: Upload artifact
+      - name: Upload binaries artifact
         uses: actions/upload-artifact@v7
         with:
           name: llama-cpp-windows-x64-cuda12-sm61-sm75-${{ env.SHORT_SHA }}
           path: ${{ env.ZIP }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload CUDA runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-cpp-windows-x64-cuda12-sm61-sm75-runtime-${{ env.SHORT_SHA }}
+          path: ${{ env.ZIP_RUNTIME }}
           if-no-files-found: error
           retention-days: 30
 
