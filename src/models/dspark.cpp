@@ -482,8 +482,7 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
     }
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
-    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
+    ggml_tensor * cur = build_layers(inp_tokens);
 
     build_logits(cur);
 
