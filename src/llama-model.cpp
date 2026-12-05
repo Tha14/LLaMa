@@ -1459,6 +1459,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::string> mapping_paths;
 
     llama_files moe_cache_files;
     std::unordered_map<const ggml_tensor *, llama_moe_cache_source> moe_cache_sources;
@@ -2177,8 +2178,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
 
@@ -2663,6 +2665,14 @@ llama_split_mode llama_model::split_mode() const {
 
 bool llama_model::no_host() const {
     return params.no_host;
+}
+
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
 }
 
 bool llama_model::no_alloc() const {

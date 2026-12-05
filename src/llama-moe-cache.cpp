@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -23,6 +24,17 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#endif
 
 namespace {
 
@@ -467,6 +479,312 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+// when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
+struct moe_cache_reader {
+    struct range {
+        ggml_tensor   * dst;
+        size_t          offs; // in dst
+        const uint8_t * src;  // in a mapping
+        size_t          size;
+    };
+
+    static constexpr int32_t n_threads = 8;
+    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+
+#ifdef _WIN32
+    using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
+#else
+    using native_file = int;
+#endif
+
+    struct file {
+        const uint8_t * addr;
+        size_t size;
+        size_t align;
+        std::unique_ptr<llama_file> f;
+        native_file fd;
+    };
+
+    // a read into a slot and the upload from it
+    struct piece {
+        native_file     fd;
+        size_t          offs;   // aligned
+        size_t          size;   // aligned
+        size_t          n_need; // bytes that must be read, less than size at the end of the file
+        size_t          align;
+        uint8_t       * buf;    // the slot, nullptr if the piece is uploaded from src
+        ggml_tensor   * dst;
+        size_t          dst_offs;
+        const uint8_t * src;
+        size_t          skew;   // of src in buf
+        size_t          n;      // bytes uploaded
+    };
+
+    struct slot {
+        uint8_t            * data;
+        ggml_backend_event_t event; // recorded after the upload from the slot, nullptr if the device has no events
+        bool                 busy;
+    };
+
+    struct stage {
+        ggml_backend_buffer_ptr buf;
+        std::vector<slot> slots;
+        size_t next = 0; // slot of the next piece
+    };
+
+    std::vector<file> files;
+    std::unordered_map<ggml_backend_t, stage> stages;
+    bool   ok    = true; // false after a failed read, then the uploads read through mmap
+    size_t bytes = 0;    // read with direct I/O
+
+    // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
+    std::vector<std::thread> workers;
+    std::mutex mutex;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<piece>   pieces;
+    std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
+    size_t n_ready = 0;
+    size_t n_taken = 0;
+    bool   stop    = false;
+
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+#if defined(__linux__) || defined(_WIN32)
+        size_t align_max = 1;
+        for (const auto & m : model.get_mappings()) {
+            auto f = std::make_unique<llama_file>(m.path.c_str(), "rb", true);
+            const size_t align = f->read_alignment();
+            if (!f->has_direct_io() || f->size() != m.size || align == 0 || (align & (align - 1)) != 0 || align > slot_size) {
+                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                continue;
+            }
+#ifdef _WIN32
+            const HANDLE fd = ReOpenFile((HANDLE) _get_osfhandle(f->file_id()), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+            if (fd == INVALID_HANDLE_VALUE) {
+                LLAMA_LOG_WARN("%s: no direct I/O for %s, its experts are read through mmap\n", __func__, m.path.c_str());
+                continue;
+            }
+#else
+            const int fd = f->file_id();
+#endif
+            align_max = std::max(align_max, align);
+            files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
+        }
+        if (files.empty()) {
+            LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
+            return;
+        }
+        for (ggml_backend_t backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+            ggml_backend_buffer_ptr buf(buft ? ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size) : nullptr);
+            uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+            if (base == nullptr || (uintptr_t) base % align_max != 0) {
+                LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
+                continue;
+            }
+            stage & st = stages[backend];
+            st.buf = std::move(buf);
+            for (int32_t i = 0; i < n_slots; ++i) {
+                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
+            }
+        }
+        for (int32_t i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this] { worker(); });
+        }
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+#else
+        GGML_UNUSED(model);
+        GGML_UNUSED(backends);
+        GGML_UNUSED(n_slots);
+        LLAMA_LOG_WARN("%s: direct I/O is not supported on this platform, the experts are read through mmap\n", __func__);
+#endif
+    }
+
+    ~moe_cache_reader() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            t.join();
+        }
+        // the backends may already be freed, the events belong to the devices
+        for (auto & [backend, st] : stages) {
+            for (slot & s : st.slots) {
+                if (s.event) {
+                    if (s.busy) {
+                        ggml_backend_event_synchronize(s.event);
+                    }
+                    ggml_backend_event_free(s.event);
+                }
+            }
+        }
+#ifdef _WIN32
+        for (const file & f : files) {
+            CloseHandle(f.fd);
+        }
+#endif
+    }
+
+    const file * find(const uint8_t * p, size_t size) const {
+        for (const file & f : files) {
+            if (p >= f.addr && p + size <= f.addr + f.size) {
+                return &f;
+            }
+        }
+        return nullptr;
+    }
+
+    // a short read continues at an aligned offset
+    static bool read_piece(const piece & p) {
+#if defined(__linux__) || defined(_WIN32)
+        size_t done = 0;
+        while (done < p.n_need) {
+#ifdef _WIN32
+            const uint64_t offs = p.offs + done;
+            OVERLAPPED ov = {};
+            ov.Offset     = (DWORD) offs;
+            ov.OffsetHigh = (DWORD) (offs >> 32);
+            ov.hEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (ov.hEvent == nullptr) {
+                return false;
+            }
+            DWORD n = 0;
+            const bool res = (ReadFile(p.fd, p.buf + done, (DWORD) (p.size - done), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING) &&
+                GetOverlappedResult(p.fd, &ov, &n, TRUE);
+            CloseHandle(ov.hEvent);
+            if (!res || n == 0) {
+                return false;
+            }
+#else
+            const ssize_t n = pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+#endif
+            if (done + (size_t) n >= p.n_need) {
+                break;
+            }
+            const size_t next = (done + (size_t) n) & ~(p.align - 1);
+            if (next <= done) {
+                return false;
+            }
+            done = next;
+        }
+        return true;
+#else
+        GGML_UNUSED(p);
+        return false;
+#endif
+    }
+
+    void worker() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
+            if (stop) {
+                return;
+            }
+            const size_t i = n_taken++;
+            const piece p = pieces[i];
+            lock.unlock();
+            const bool res = read_piece(p);
+            lock.lock();
+            state[i] = res ? 1 : 2;
+            cv_done.notify_all();
+        }
+    }
+
+    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+        const auto it = stages.find(backend);
+        if (!ok || it == stages.end()) {
+            for (const range & r : ranges) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+            }
+            return;
+        }
+        stage & st = it->second;
+
+        // the workers are idle between uploads
+        pieces.clear();
+        for (const range & r : ranges) {
+            const file * f = find(r.src, r.size);
+            if (f == nullptr) {
+                ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                continue;
+            }
+            for (size_t done = 0; done < r.size; ) {
+                const size_t offs   = (r.src - f->addr) + done;
+                const size_t skew   = offs & (f->align - 1);
+                const size_t n      = std::min(r.size - done, slot_size - skew);
+                const size_t n_read = GGML_PAD(skew + n, f->align);
+                const size_t start  = offs - skew;
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
+                done += n;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state.assign(pieces.size(), 0);
+            n_ready = 0;
+            n_taken = 0;
+        }
+
+        // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
+        size_t n_disp = 0;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
+                slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
+                if (s.busy) {
+                    if (s.event) {
+                        ggml_backend_event_synchronize(s.event);
+                    } else {
+                        ggml_backend_synchronize(backend);
+                    }
+                    s.busy = false;
+                }
+                pieces[n_disp].buf = s.data;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    n_ready = ++n_disp;
+                }
+                cv_work.notify_one();
+            }
+
+            const piece & p = pieces[i];
+            if (p.buf != nullptr) {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_done.wait(lock, [&] { return state[i] != 0; });
+                if (state[i] == 2 && ok) {
+                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                    ok = false;
+                }
+            }
+            if (p.buf != nullptr && state[i] == 1) {
+                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                slot & s = st.slots[(st.next + i) % st.slots.size()];
+                if (s.event) {
+                    ggml_backend_event_record(s.event, backend);
+                }
+                s.busy = true;
+                bytes += p.n;
+            } else {
+                ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
+            }
+        }
+
+        st.next = (st.next + n_disp) % st.slots.size();
+    }
+};
+
 }
 
 struct llama_moe_cache::impl {
@@ -591,6 +909,9 @@ struct llama_moe_cache::impl {
     int32_t dedup = 1;
     std::vector<int32_t> key_layer_of; // [n_layer] layer whose cache entries layer il uses, -1 if not cached
 
+    std::unique_ptr<moe_cache_reader> reader;
+    std::vector<moe_cache_reader::range> uploads;
+
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
@@ -632,7 +953,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool direct_io) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1037,6 +1358,19 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        if (direct_io && !no_alloc) {
+            std::vector<ggml_backend_t> cache_backends;
+            for (const device & d : devices) {
+                if (d.host_bytes > 0) {
+                    cache_backends.push_back(d.backend);
+                }
+            }
+            reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+            if (reader->stages.empty()) {
+                reader.reset();
+            }
+        }
+
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
@@ -1384,7 +1718,12 @@ struct llama_moe_cache::impl {
                 }
             } else {
                 llama_moe_cache_for_each_fill_run(fills, [&](const moe_cache_lru::fill & fill, size_t n) {
-                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fill.expert*expert_size, fill.slot*expert_size, n*expert_size);
+                    const uint8_t * src = (const uint8_t *) w->data + fill.expert*expert_size;
+                    if (reader) {
+                        uploads.push_back({ bank, fill.slot*expert_size, src, n*expert_size });
+                    } else {
+                        ggml_backend_tensor_set_async(backend, bank, src, fill.slot*expert_size, n*expert_size);
+                    }
                     bytes += n*expert_size;
                 });
             }
@@ -1398,6 +1737,11 @@ struct llama_moe_cache::impl {
                     }
                 }
             });
+        }
+
+        if (!uploads.empty()) {
+            reader->upload(backend, uploads);
+            uploads.clear();
         }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
@@ -1716,11 +2060,14 @@ struct llama_moe_cache::impl {
         if (!out.empty()) {
             LLAMA_LOG_INFO("%s", out.c_str());
         }
+        if (reader) {
+            LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool direct_io) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, direct_io)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -1871,6 +2218,21 @@ std::string llama_moe_cache::stats_string() const {
     return pimpl->stats_string();
 }
 
+bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+    if (!pimpl->reader) {
+        return false;
+    }
+    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    return true;
+}
+
+void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
+    if (!pimpl->uploads.empty()) {
+        pimpl->reader->upload(backend, pimpl->uploads);
+        pimpl->uploads.clear();
+    }
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
@@ -1883,6 +2245,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    if (pimpl->reader) {
+        for (const auto & [backend, st] : pimpl->reader->stages) {
+            res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
+        }
     }
     return res;
 }
