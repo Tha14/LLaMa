@@ -1225,29 +1225,6 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
-// TODO: [TAG_MUL_MAT_ID_SKIP] see https://github.com/ggml-org/llama.cpp/pull/26631
-static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
-    const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-    if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0) {
-        return false;
-    }
-    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
-        const ggml_tensor * node = ggml_graph_node(gf, i);
-        if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
-            continue;
-        }
-        const ggml_tensor * ids = node->src[2];
-        std::vector<int32_t> row(ids->ne[0]);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            ggml_backend_tensor_get(ids, row.data(), i1*ids->nb[1], ids->ne[0]*sizeof(int32_t));
-            if (std::find(row.begin(), row.end(), -1) != row.end()) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 struct test_case {
     virtual ~test_case() {}
 
@@ -1448,10 +1425,10 @@ struct test_case {
         return false;
     }
 
-    test_status_t eval(ggml_backend_t backend1,
-                       ggml_backend_t backend2,
-                       const char *   op_names_filter,
-                       printer *      output_printer) {
+    virtual test_status_t eval(ggml_backend_t backend1,
+                               ggml_backend_t backend2,
+                               const char *   op_names_filter,
+                               printer *      output_printer) {
         mode = MODE_TEST;
 
         ggml_init_params params = {
@@ -1544,13 +1521,6 @@ struct test_case {
         initialize_tensors(ctx.get());
         if (ctx_weights) {
             initialize_tensors(ctx_weights.get());
-        }
-
-        // TODO: [TAG_MUL_MAT_ID_SKIP] @ngxson : remove this once CUDA implements mul_mat_id with -1 = skipped
-        if (backend_lacks_skipped_ids(backend1, gf)) {
-            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false, "not supported");
-            print_test_result_locked(output_printer, result);
-            return test_status_t::NOT_SUPPORTED;
         }
 
         // compare
@@ -4947,11 +4917,13 @@ struct test_l2_clip : public test_case {
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
 // is stored to, as when the recurrent states are read in place from the cache
+// with cur_in_place, the residual add is in place over cur, so the conv writes its output over its input
 struct test_short_conv : public test_case {
     const int64_t C, Ts, S, H, n_slots;
     const bool    res;
     const int64_t K; // the conv width
     const bool    in_place;
+    const bool    cur_in_place;
 
     std::vector<ggml_tensor *> verify;
 
@@ -4964,12 +4936,12 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, cur_in_place);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool cur_in_place = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), cur_in_place(cur_in_place) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -5040,11 +5012,104 @@ struct test_short_conv : public test_case {
         }
         out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf((float) ((H ? 2 : 1)*K + 1)));
         if (res) {
-            out = ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
+            out = cur_in_place ? ggml_add_inplace(ctx, cur, out) : ggml_add(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T), out);
         }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
+    }
+};
+
+// the short conv through the scheduler, which runs graph_optimize and so gives the fusion its scratch memory
+// compared with the same graph computed directly on the backend, without scratch memory
+struct test_short_conv_sched : public test_short_conv {
+    using test_short_conv::test_short_conv;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHORT_CONV_SCHED";
+    }
+
+    test_status_t eval(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter,
+                       printer * output_printer) override {
+        mode = MODE_TEST;
+        if (!matches_filter(nullptr, op_names_filter)) {
+            return test_status_t::SKIPPED;
+        }
+        const auto report = [&](test_status_t status, const char * msg) {
+            print_test_result_locked(output_printer, test_result(ggml_backend_name(backend), op_desc(nullptr), vars(), "test",
+                status != test_status_t::NOT_SUPPORTED, status == test_status_t::OK, msg));
+            return status;
+        };
+
+        std::vector<float> results[2];
+        for (int scheduled = 0; scheduled < 2; ++scheduled) {
+            const ggml_init_params params = { ggml_tensor_overhead()*256 + ggml_graph_overhead(), NULL, true };
+            ggml_context_ptr ctx(ggml_init(params));
+            GGML_ASSERT(ctx);
+            gf = ggml_new_graph(ctx.get());
+            ggml_tensor * out   = build_graph(ctx.get());
+            ggml_tensor * state = ggml_get_tensor(ctx.get(), "state");
+            ggml_set_output(out);
+            ggml_set_output(state);
+            ggml_build_forward_expand(gf, out);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (!ggml_backend_supports_op(backend, t)) {
+                    return report(test_status_t::NOT_SUPPORTED, "not supported");
+                }
+            }
+
+            ggml_backend_buffer_ptr buf;
+            ggml_backend_sched_ptr  sched;
+            if (scheduled) {
+                ggml_backend_t backends[] = { backend, backend_cpu };
+                sched.reset(ggml_backend_sched_new(backends, NULL, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    ggml_backend_sched_set_tensor_backend(sched.get(), t, backend);
+                }
+                if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                    return report(test_status_t::FAIL, "scheduled graph allocation failed");
+                }
+            } else {
+                buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+                if (!buf) {
+                    return report(test_status_t::FAIL, "direct graph allocation failed");
+                }
+            }
+
+            // the same inputs in both runs, the scheduler does not allocate the tensors that are not in the graph
+            std::minstd_rand rng(42);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != NULL; t = ggml_get_next_tensor(ctx.get(), t)) {
+                if (t->op == GGML_OP_NONE && t->view_src == NULL) {
+                    std::vector<float> data(ggml_nelements(t));
+                    for (float & v : data) {
+                        v = dist(rng);
+                    }
+                    if (t->buffer) {
+                        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+                    }
+                }
+            }
+
+            const ggml_status status = scheduled ? ggml_backend_sched_graph_compute(sched.get(), gf) :
+                                                  ggml_backend_graph_compute(backend, gf);
+            if (status != GGML_STATUS_SUCCESS) {
+                return report(test_status_t::FAIL, "compute failed");
+            }
+            for (ggml_tensor * t : { state, out }) {
+                const size_t n0 = results[scheduled].size();
+                results[scheduled].resize(n0 + ggml_nelements(t));
+                ggml_backend_tensor_get(t, results[scheduled].data() + n0, 0, ggml_nbytes(t));
+            }
+        }
+
+        const double err = nmse(results[0].data(), results[1].data(), results[0].size());
+        if (!(err <= max_nmse_err())) {
+            const std::string msg = "NMSE = " + std::to_string(err) + " > " + std::to_string(max_nmse_err());
+            return report(test_status_t::FAIL, msg.c_str());
+        }
+        return report(test_status_t::OK, "");
     }
 };
 
@@ -6903,7 +6968,11 @@ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = fals
 
 static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = false) {
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-        if (t->type != GGML_TYPE_I32) {
+        if (skip && t->op != GGML_OP_NONE && !ggml_is_view_op(t->op) && t->type == GGML_TYPE_F32) {
+            // a result row of a skipped slot that is not written stays NaN
+            std::vector<float> data(ggml_nelements(t), NAN);
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        } else if (t->type != GGML_TYPE_I32) {
             init_tensor_uniform(t);
         }
     }
@@ -7053,6 +7122,21 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
                 }
             } else {
                 init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// MUL_MAT_ID with all slots skipped, the result is all zeros
+struct test_mul_mat_id_skip_all : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",skip_all=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32 && !ggml_is_view_op(t->op)) {
+                std::vector<int32_t> data(ggml_nelements(t), -1);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             }
         }
     }
@@ -7249,12 +7333,13 @@ struct test_mul_mat_id_fusion : public test_case {
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
+    const bool skip; // set some ids to a negative value
     ggml_tensor * routed = nullptr;
     ggml_tensor * shared = nullptr;
 
-    test_mul_mat_id_shared(ggml_type type, int64_t n) : type(type), n(n) {}
+    test_mul_mat_id_shared(ggml_type type, int64_t n, bool skip = false) : type(type), n(n), skip(skip) {}
 
-    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string vars() override { return VARS_TO_STR3(type, n, skip); }
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SHARED"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
@@ -7275,7 +7360,7 @@ struct test_mul_mat_id_shared : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, 8);
+        init_mul_mat_id_tensors(ctx, 8, skip);
     }
 };
 
@@ -12398,10 +12483,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
-        for (int64_t Ts : { 1, 3, 33 }) {
+        for (int64_t Ts : { 1, 3, 8, 9, 33 }) {
             for (int64_t S : { 1, 2 }) {
                 test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, true));
             }
+        }
+    }
+    // longer sequences: the threads split a sequence into runs, an in-place past needs the scratch memory of the scheduler
+    for (int64_t H : { 0, 8 }) {
+        for (bool res : { false, true }) {
+            for (bool in_place : { false, true }) {
+                test_cases.emplace_back(new test_short_conv(1024, 100, 1, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv(256, 70, 2, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv_sched(1024, 100, 1, H, 0, res, 4, in_place));
+                test_cases.emplace_back(new test_short_conv_sched(256, 70, 2, H, 0, res, 4, in_place));
+            }
+        }
+        for (int64_t Ts : { 1, 8, 9 }) {
+            test_cases.emplace_back(new test_short_conv_sched(1024, Ts, 2, H, 0, true, 4, true));
+        }
+        test_cases.emplace_back(new test_short_conv_sched(1024, 100, 2, H, 4, true));
+    }
+    // dst in place over cur: one thread runs up to 64 tokens in place, longer sequences are not fused
+    for (int64_t H : { 0, 8 }) {
+        for (bool in_place : { false, true }) {
+            for (int64_t Ts : { 3, 9, 64, 100 }) {
+                for (int64_t S : { 1, 2 }) {
+                    test_cases.emplace_back(new test_short_conv(1024, Ts, S, H, 0, true, 4, in_place, true));
+                }
+            }
+        }
+        for (int64_t Ts : { 9, 100 }) {
+            test_cases.emplace_back(new test_short_conv(1024, Ts, 2, H, 4, true, 4, false, true));
         }
     }
     for (int64_t T : { 1, 3 }) {
@@ -14436,6 +14549,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
+            test_cases.emplace_back(new test_mul_mat_id_shared(type, n, true));
         }
     }
 
@@ -14520,6 +14634,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // skipped slots at 2 to 32 tokens with K = 2 units of 256 values, e.g. for the CUDA few-row MMQ, and with all slots skipped
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
+                             GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
+        for (bool b : {false, true}) {
+            for (int n : {2, 3, 5, 8, 9, 16, 32}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, b, 96, n, 512, 0, false, true));
+            }
+        }
+        for (int n : {1, 2, 8, 9, 33}) {
+            test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
+        }
+    }
+    // BF16 src1, CUDA takes MMVF for these
+    for (int n : {1, 2, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
+    }
+    // more tokens than the CUDA MMF takes, the experts are done one by one
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, 600, 64, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, 600, 64, 0, false, true));
+    // more tokens than a GPU has SMs, a CUDA block zeroes the rows of several tokens
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 8, 4, false, 96, 600, 512, 0, false, true));
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
@@ -15647,8 +15783,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                 }
                                 // the lane scale does a GET_ROWS on the ids, which does not accept -1
                                 if (use_id && !with_lane_scale) {
-                                    test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 8, 32, 256,
-                                        use_id, 16, 8, b, with_bias, with_gate, with_lane_scale, {1, 1}, true));
+                                    for (int64_t m_batch : { 1, 8 }) {
+                                        test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, m_batch, 32, 256,
+                                            use_id, 16, 8, b, with_bias, with_gate, with_lane_scale, {1, 1}, true));
+                                    }
                                 }
                             }
                         }
@@ -15722,6 +15860,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // The same with experts (~1280 tiles each): 17 tokens with broadcast input (one MMA tile per warp), 2048 tokens without (two, several column tiles per expert).
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU,      2048,   128, 256, true, 40, 8, false));
+    // with skipped slots
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true, false, true, false, { 4, 2 }, true));
     // NVFP4 with experts, without and with per-expert weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true,  false, true, true));
