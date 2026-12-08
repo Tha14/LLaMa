@@ -5305,7 +5305,6 @@ std::string llama_get_moe_cache_stats(const struct llama_context * ctx) {
     const llama_moe_cache * moe_cache = ctx->get_moe_cache();
     return moe_cache ? moe_cache->stats_string() : std::string();
 }
-
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }

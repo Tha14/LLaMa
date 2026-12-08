@@ -971,9 +971,8 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr,
-        bool pos_invariant = false, const size_t moe_cache_host_size = 0,
-        const std::vector<float> & tensor_split = {}) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        const std::vector<float> & tensor_split = {}, const size_t moe_cache_host_size = 0) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1002,10 +1001,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
-        const size_t moe_cache_host_size = 0, const uint32_t moe_cache_borrow = 0,
-        const std::vector<float> & tensor_split = {}) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size, tensor_split);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const uint32_t moe_cache_borrow = 0,
+        const size_t moe_cache_host_size = 0, const std::vector<float> & tensor_split = {}) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, tensor_split, moe_cache_host_size);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1496,15 +1494,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         llama_split_mode                split_mode;
         bool                            host_experts; // keep the experts in host memory, see host_experts_test
         size_t                          moe_cache_size;
-        size_t                          moe_cache_host_size;
         uint32_t                        moe_cache_borrow; // n_ubatch of a MoE cache that borrows the compute buffer (see get_logits_chunked), 0 for none
+        size_t                          moe_cache_host_size;
         std::vector<float>              tensor_split;     // by free memory if empty
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false,
-                size_t moe_cache_size = 0, size_t moe_cache_host_size = 0, uint32_t moe_cache_borrow = 0,
+                size_t moe_cache_size = 0, uint32_t moe_cache_borrow = 0, size_t moe_cache_host_size = 0,
                 std::vector<float> tensor_split = {})
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts),
-              moe_cache_size(moe_cache_size), moe_cache_host_size(moe_cache_host_size), moe_cache_borrow(moe_cache_borrow),
+              moe_cache_size(moe_cache_size), moe_cache_borrow(moe_cache_borrow), moe_cache_host_size(moe_cache_host_size),
               tensor_split(std::move(tensor_split)) {}
     };
 
@@ -1551,11 +1549,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, false, 4*1024*1024, 5*1024*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host cache", LLAMA_SPLIT_MODE_LAYER, false, 4*1024*1024, 0, 5*1024*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, false, 4*1024*1024, 1);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE host fallback", LLAMA_SPLIT_MODE_LAYER, false, 4*1024*1024, 0, 1);
                 // the cache also borrows the compute buffer of the large ubatches while only small ones run
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, borrow", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024, 0, 64);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, borrow", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024, 64);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it
                 if (devices_meta.size() > 1) {
@@ -1563,7 +1561,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     // each GPU gets 2 MoE layers of the borrow fixture and 2 slots, and borrows its own compute buffer
                     // only the first GPU copies the experts of the large ubatches, so the second has room only with larger ubatches
-                    dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0], devices_meta[1]}, "MoE cache, borrow, layer split", LLAMA_SPLIT_MODE_LAYER, true, 2048*1024, 0, 256);
+                    dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0], devices_meta[1]}, "MoE cache, borrow, layer split", LLAMA_SPLIT_MODE_LAYER, true, 2048*1024, 256);
                     dev_configs.back().tensor_split = {1.0f, 1.0f};
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
@@ -1672,7 +1670,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                         model_and_ctx_dev = get_model_and_ctx(
                             host_cache ? nullptr : gguf_dev, host_cache_file, seed, stdev, dc.devs, dc.split_mode, encode,
-                            overrides, dc.moe_cache_size, dc.moe_cache_host_size, dc.moe_cache_borrow, dc.tensor_split);
+                            overrides, dc.moe_cache_size, dc.moe_cache_borrow, dc.moe_cache_host_size, dc.tensor_split);
                         if (host_cache_file != nullptr) {
                             fclose(host_cache_file);
                             host_cache_file = nullptr;
@@ -1784,7 +1782,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, 0, dc.moe_cache_borrow, dc.tensor_split);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_borrow, 0, dc.tensor_split);
                             int n_fill_roundtrip = 0;
                             const std::vector<float> logits_roundtrip = dc.moe_cache_borrow ?
                                 get_logits_chunked(model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, n_fill_roundtrip) :

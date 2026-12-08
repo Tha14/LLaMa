@@ -1041,8 +1041,9 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
-    bool no_host() const;
+    llama_load_mode  load_mode()  const;
     bool no_alloc() const;
+    bool no_host()  const;
 
     size_t moe_cache_host_size() const;
     const llama_moe_cache_source * moe_cache_source(const ggml_tensor * tensor) const;
