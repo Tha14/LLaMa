@@ -1,4 +1,5 @@
-import { CLI_FLAGS } from '#lib/constants/index.ts';
+import { CLI_FLAGS, TOOL_SOURCE_ENVIRONMENT } from '#lib/constants/index.ts';
+import { ToolEnvironment, ToolSource } from '#lib/enums/index.ts';
 import type { ToolProviderEmptyHint } from '#lib/extensions/index.ts';
 import { conversationsStore, toolsStore } from '#lib/stores/index.ts';
 import type { ToolEntry, ToolGroup } from '#lib/types/index.ts';
@@ -11,7 +12,16 @@ export interface UseToolsPanelReturn {
 	/** What each tool provider says while there is no tool to list. */
 	readonly providerHints: ToolProviderEmptyHint[];
 	readonly totalToolCount: number;
+	/**
+	 * Every tool a chat can have, the built-in ones and the MCP servers' included, and how many
+	 * of them are on: what the Tools panel lists, counted for the row that opens it.
+	 */
+	readonly allToolCounts: { enabled: number; total: number };
 	readonly noToolsInfoMessage: string | null;
+	/** The tools of the machine llama-server runs on: the Computer group. */
+	readonly computerGroup: ToolGroup | undefined;
+	/** The MCP servers' groups: custom tools are listed only under Tools. */
+	readonly otherGroups: ToolGroup[];
 	isGroupChecked(group: ToolGroup): boolean;
 	getEnabledToolCount(group: ToolGroup): number;
 	getGroupCheckState(group: ToolGroup): { checked: boolean; indeterminate: boolean };
@@ -29,7 +39,7 @@ export interface UseToolsPanelReturn {
 /**
  * Shared reactive state and helpers for the tools panel UI.
  *
- * Used by both the desktop dropdown (`ChatFormActionAddToolsSubmenu`)
+ * Used by both the desktop dropdown (`ChatFormActionAddToolsRow`)
  * and the mobile drawer (`ChatFormActionAddDrawer`) to avoid
  * duplicating group filtering, checked-state derivation, and favicon logic.
  *
@@ -37,27 +47,55 @@ export interface UseToolsPanelReturn {
  * active conversation it edits that conversation's tool policy, on the
  * new-chat screen it edits the global defaults seeded into new conversations.
  */
+/** The groups a tools list shows: the tools that run in the browser are always on and not listed. */
+function listedGroups(): ToolGroup[] {
+	return toolsStore.toolGroups.filter((g) => g.source !== ToolSource.BROWSER || !!g.serverId);
+}
+
+/** Whether a group is the computer's own tools, which the Environment card lists, not the MCP servers. */
+function isComputerGroup(group: ToolGroup): boolean {
+	return !group.serverId && TOOL_SOURCE_ENVIRONMENT[group.source] === ToolEnvironment.COMPUTER;
+}
+
+/**
+ * Whether the MCP servers card has a row: a server or tool group. The same list `otherGroups`
+ * makes.
+ */
+export function hasToolsPanelServers(): boolean {
+	return listedGroups().some((group) => !!group.serverId);
+}
+
 export function useToolsPanel(): UseToolsPanelReturn {
 	const expandedGroups = new SvelteSet<string>();
-	const groups = $derived(toolsStore.toolGroups);
+	const groups = $derived(listedGroups());
 	// groups without an id are 1:1 with tool categories; a provider's tools group by id
 	const categoryGroups = $derived(groups.filter((g) => !g.serverId));
 	const providerGroups = $derived(groups.filter((g) => !!g.serverId));
+	const computerGroup = $derived(categoryGroups.find(isComputerGroup));
+	// a provider switched off has nothing to point at: what sets it up is hidden
 	const providerHints = $derived(
-		toolsStore.providers.flatMap((provider) => provider.emptyHint?.() ?? [])
+		toolsStore.enabledProviders.flatMap((provider) => provider.emptyHint?.() ?? [])
 	);
 	const totalToolCount = $derived(groups.reduce((n, g) => n + g.tools.length, 0));
+	const allToolCounts = $derived.by(() => {
+		const all = toolsStore.toolGroups;
+
+		return {
+			enabled: all.reduce((n, group) => n + getEnabledToolCount(group), 0),
+			total: all.reduce((n, group) => n + group.tools.length, 0)
+		};
+	});
 	const noToolsInfoMessage = $derived.by(() => {
 		if (toolsStore.loading) return null;
 
-		if (toolsStore.toolGroups.length > 0) return null;
+		if (groups.length > 0) return null;
 
 		const message = [
 			`To enable Server Tools you need to run llama-server with ${CLI_FLAGS.TOOLS} all or ${CLI_FLAGS.TOOLS} <name> flag.`,
 			...providerHints.map((hint) => hint.sentence)
 		].join(' ');
 
-		// Tools endpoint unreachable (403) — server started without tools
+		// Tools endpoint unreachable (403 or 404): server started without tools
 		if (toolsStore.isToolsEndpointUnreachable) return message;
 
 		// Other errors — return null so UI shows "Failed to load tools"
@@ -129,7 +167,11 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	}
 
 	function handleOpen(): void {
-		if (!toolsStore.hasServerTools && !toolsStore.loading) {
+		if (
+			!toolsStore.hasServerTools &&
+			!toolsStore.loading &&
+			!toolsStore.isToolsEndpointUnreachable
+		) {
 			toolsStore.fetchServerTools();
 		}
 
@@ -137,8 +179,14 @@ export function useToolsPanel(): UseToolsPanelReturn {
 	}
 
 	return {
+		get allToolCounts() {
+			return allToolCounts;
+		},
 		get categoryGroups() {
 			return categoryGroups;
+		},
+		get computerGroup() {
+			return computerGroup;
 		},
 		expandedGroups,
 		getEnabledToolCount,
@@ -151,6 +199,9 @@ export function useToolsPanel(): UseToolsPanelReturn {
 		isToolParentDisabled,
 		get noToolsInfoMessage() {
 			return noToolsInfoMessage;
+		},
+		get otherGroups() {
+			return providerGroups;
 		},
 		get providerGroups() {
 			return providerGroups;

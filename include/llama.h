@@ -159,6 +159,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -358,7 +359,6 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
-        size_t moe_cache_host_size; // host cache in bytes for routed MoE experts read from the model files, per context [EXPERIMENTAL]
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -411,6 +411,10 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -428,7 +432,6 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
-        bool moe_cache_direct_io; // read the experts uploaded by the MoE cache from the model files with direct I/O instead of through mmap [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -450,6 +453,12 @@ extern "C" {
         const char * name;
         const float * data;
         size_t size;
+    };
+
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
     };
 
     // model quantization parameters
@@ -478,6 +487,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -603,8 +613,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1216,7 +1229,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);

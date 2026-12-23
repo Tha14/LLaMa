@@ -64,6 +64,7 @@ export {
 	ModelCapability,
 	ModelDraftSidecar,
 	ModelModality,
+	ModelNameStyle,
 	ModelSelectableFileKind
 } from './model.enums';
 
@@ -102,6 +103,7 @@ export {
 	ScrollCarouselVariant,
 	SidebarAction,
 	SidebarSectionKind,
+	TitlebarLayout,
 	TooltipSide,
 	UrlProtocol
 } from './ui.enums';
@@ -118,6 +120,7 @@ export {
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
 	ServerToolType,
+	ToolEnvironment,
 	ToolSource,
 	ToolPermissionDecision,
 	ToolPermissionMode,

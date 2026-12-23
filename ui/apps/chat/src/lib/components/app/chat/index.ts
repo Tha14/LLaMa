@@ -173,6 +173,7 @@ export { default as ChatFormActionsAdd } from './ChatForm/ChatFormActions/ChatFo
  * setting for the microphone on empty input is on.
  */
 export { default as ChatFormActionRecord } from './ChatForm/ChatFormActions/ChatFormActionRecord.svelte';
+export { default as ChatFormActionVoiceMenu } from './ChatForm/ChatFormActions/ChatFormActionVoiceMenu.svelte';
 
 /**
  * The actions row while the chat form records: cancel, the live waveform and the
@@ -202,18 +203,11 @@ export { default as ChatFormActionSubmit } from './ChatForm/ChatFormActions/Chat
  */
 export { default as ChatFormActionReasoning } from './ChatForm/ChatFormActions/ChatFormActionReasoning.svelte';
 
-/**
- * **ChatFormActionAddToolsSubmenu** - The + menu's Tools row
- *
- * Shows how many tools are on and opens the tools panel under the chat form.
- */
-export { default as ChatFormActionAddToolsSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddToolsSubmenu.svelte';
-
 /** The tool permission mode under the composer: its name, opening a menu of the modes. */
 export { default as ChatFormPermissionMode } from './ChatForm/ChatFormPermissionMode/ChatFormPermissionMode.svelte';
 
-/** The + menu's MCP Servers row: a switch per connected server, while Enable MCP is on. */
-export { default as ChatFormActionAddMcpServersSubmenu } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddMcpServersSubmenu.svelte';
+/** The + menu's Tools row: every tool counted, opening the tools panel under the chat form. */
+export { default as ChatFormActionAddToolsRow } from './ChatForm/ChatFormActions/ChatFormActionAdd/ChatFormActionAddToolsRow.svelte';
 
 /**
  * Compact context-usage gauge with per-turn and cumulative breakdown in the tooltip.
@@ -589,6 +583,11 @@ export { default as ChatTabs } from './ChatTabs/ChatTabs.svelte';
  * Shows drop zone indicator to guide users where to release files.
  * Integrated with ChatScreen's drag-drop file upload handling.
  */
+/**
+ * A `?q=` link's prompt drawn as sent, with the sent message's layout and action icons, until the sent message and its reply replace it, so nothing moves then.
+ */
+export { default as ChatScreenDeepLinkPrompt } from './ChatScreen/ChatScreenDeepLinkPrompt.svelte';
+
 export { default as ChatScreenDragOverlay } from './ChatScreen/ChatScreenDragOverlay.svelte';
 
 /**

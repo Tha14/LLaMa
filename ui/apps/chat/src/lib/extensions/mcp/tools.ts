@@ -115,8 +115,18 @@ function listTools(): ToolProviderEntry[] {
 
 	const out: ToolProviderEntry[] = [];
 	const connections = mcpStore.getConnections();
+	// a connection can outlive its MCP server for a moment (removed or switched off, closing):
+	// only the saved MCP servers that are on list tools, so every view follows at once
+	const enabledIds = new Set(
+		mcpStore
+			.getServers()
+			.filter((server) => server.enabled)
+			.map((server) => server.id)
+	);
 
 	for (const [serverId, connection] of connections) {
+		if (!enabledIds.has(serverId)) continue;
+
 		const groupLabel = mcpStore.getServerDisplayName(serverId);
 
 		for (const tool of connection.tools) {
@@ -201,24 +211,21 @@ export function enableAllToolsForServer(serverId: string): void {
 	]);
 }
 
+/** What the MCP servers' tools are called. */
+const MCP_TOOLS_LABEL = 'MCP Tools';
 const toolProvider: ToolProvider = {
-	// only while MCP is on: none added, none switched on, or the ones on still without tools
-	// (connecting, failed, or offering none)
-	emptyHint: () =>
-		mcpStore.isFeatureEnabled
-			? {
-					action:
-						mcpStore.getServers().length === 0
-							? 'Add MCP Server(s) to access'
-							: mcpStore.hasEnabledServers()
-								? 'Your MCP Server(s) are on but have no'
-								: 'Enable MCP Server(s) to access',
-					sentence: 'To see MCP Tools you need to add / enable MCP Server(s).',
-					toolsLabel: 'MCP Tools'
-				}
-			: undefined,
+	// none added, or the ones added still without tools (connecting, failed, or offering none)
+	emptyHint: () => ({
+		action:
+			mcpStore.getServers().length === 0
+				? 'Add an MCP server to access'
+				: 'Your MCP servers have no',
+		sentence: 'To see MCP tools, add an MCP server.',
+		toolsLabel: MCP_TOOLS_LABEL
+	}),
+	enabled: () => mcpStore.isFeatureEnabled,
 	entries: listTools,
-	async execute(call, signal) {
+	async execute(call, { signal }) {
 		// a name both offer is the browser server's, its tool is the one listed first, unless
 		// that server is switched off: then the tool the model was given is llama-server's
 		const browserServerId = mcpStore.getToolServer(call.name);
@@ -240,6 +247,7 @@ const toolProvider: ToolProvider = {
 	groupIcon: (serverId) => mcpStore.getServerFavicon(serverId),
 	groupIdentity: McpToolGroupIdentity,
 	isConfigured: () => mcpStore.hasEnabledServers() || llamaServerMcpServers().length > 0,
+	label: MCP_TOOLS_LABEL,
 	/**
 	 * Initialize every settings-enabled server. The tools store filters by the
 	 * policy afterwards, so switching policies never re-initializes connections.
