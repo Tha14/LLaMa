@@ -1199,6 +1199,7 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     host_stats stats_host;
+    host_stats stats_host_large; // large batches: hits are experts uploaded from the host tier, misses are read without it
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1220,6 +1221,7 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     size_t host_size = 0; // host RAM tier between the device cache and the model files
+    bool   host_large = true; // large batches read the host tier, LLAMA_MOE_CACHE_HOST_LARGE=0 turns it off
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1499,6 +1501,9 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
+        if (const char * env_host_large = getenv("LLAMA_MOE_CACHE_HOST_LARGE"); env_host_large != nullptr && *env_host_large != '\0') {
+            host_large = atoi(env_host_large) != 0;
+        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -2642,6 +2647,69 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // large batches only read the host tier, so the experts used in generation stay in it
+    // offset is the start of an expert, size can end with a part of the next expert, or be only that part: it pads the last expert
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+        const bool use_reader = reader && !pins.has(w);
+        auto upload_model = [&](size_t offs, size_t n) {
+            const uint8_t * src = (const uint8_t *) w->data + offs;
+            if (use_reader) {
+                uploads.push_back({ dst, offs, src, n });
+            } else {
+                ggml_backend_tensor_set_async(backend, dst, src, offs, n);
+            }
+        };
+
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        const binding * b = host_large && it_dev != devices.end() ? find_binding_dev(w, (int32_t) (it_dev - devices.begin())) : nullptr;
+        const group * tier = b != nullptr ? &host_tier(groups[layers[b->il].ig]) : nullptr;
+        if (tier == nullptr || tier->n_host_slots == 0) {
+            if (use_reader) {
+                upload_model(offset, size);
+            }
+            return use_reader;
+        }
+
+        const int32_t   pil         = layers[b->il].phys_il >= 0 ? layers[b->il].phys_il : b->il;
+        const int32_t * slots       = tier->host_lru.slot_map[pil];
+        const size_t    expert_size = w->nb[2];
+        const int64_t   first       = offset/expert_size;
+        const int64_t   n_experts   = size/expert_size;
+        const size_t    padding     = size%expert_size;
+        GGML_ASSERT(offset%expert_size == 0);
+
+        for (int64_t i = 0; i < n_experts; ) {
+            const int32_t slot = slots[first + i];
+            const bool    hit  = slot < tier->n_host_slots;
+            int64_t n = 1;
+            while (i + n < n_experts && (hit ?
+                    slots[first + i + n] == slot + n && (slot + n) % tier->host_chunk_slots != 0 :
+                    slots[first + i + n] >= tier->n_host_slots)) {
+                n++;
+            }
+            const size_t offs = (first + i)*expert_size;
+            if (hit) {
+                ggml_backend_tensor_set_async(backend, dst, tier->host_slot(b->ip, slot), offs, n*expert_size);
+                stats_host_large.hits  += n;
+                stats_host_large.bytes += n*expert_size;
+            } else {
+                upload_model(offs, n*expert_size);
+                stats_host_large.misses += n;
+            }
+            i += n;
+        }
+        if (padding > 0) {
+            // the padding only has to be valid data, any expert in the tier will do
+            const size_t offs = offset + n_experts*expert_size;
+            if (tier->host_lru.key_of[0] >= 0) {
+                ggml_backend_tensor_set_async(backend, dst, tier->host_slot(b->ip, 0), offs, padding);
+            } else {
+                upload_model(offs, padding);
+            }
+        }
+        return true;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
         if (it_dev == devices.end()) {
@@ -3248,6 +3316,10 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
+        if (stats_host_large.hits + stats_host_large.misses > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu expert tensors uploaded from the host cache, %.2f MiB, %zu from the model files\n",
+                stats_host_large.hits, stats_host_large.bytes/1024.0/1024.0, stats_host_large.misses);
+        }
         const size_t n_host = stats_host.hits + stats_host.misses;
         if (n_host > 0 || stats_host.fallback_experts > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: device misses: host hits = %zu, host misses = %zu, fallback experts = %zu, host hit rate = %.2f%%; disk: reads = %zu, read = %.2f MiB\n",
@@ -3517,12 +3589,8 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
-bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    if (!pimpl->reader || pimpl->pins.has(w)) {
-        return false;
-    }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
-    return true;
+bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+    return pimpl->upload_experts(backend, w, dst, offset, size);
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
